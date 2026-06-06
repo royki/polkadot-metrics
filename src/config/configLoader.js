@@ -19,7 +19,9 @@ class ConfigLoader {
 
             // Load the YAML/YML file
             const fileContent = fs.readFileSync(resolvedPath, 'utf8');
-            return yaml.load(fileContent);
+            const config = yaml.load(fileContent);
+            this.validateConfig(config);
+            return config;
         } catch (e) {
             throw new Error(`Failed to load configuration: ${e.message}`);
         }
