@@ -1,17 +1,26 @@
 const express = require('express');
-const PolkadotAPI = require('../api/polkadotApi');
 const MetricsManager = require('../metrics/metricsManager');
 const ConfigLoader = require('../config/configLoader');
 const logger = require('../utils/logger');
+const polkadotApi = require('../api/apiInstance');
 
 const router = express.Router();
+
+const CACHE_TTL_MS = 30 * 1000;
+let metricsCache = { output: null, timestamp: 0 };
+
+function isPrometheusNumeric(v) {
+    if (v === null || v === undefined) return false;
+    if (typeof v === 'boolean') return true;
+    if (typeof v === 'number') return isFinite(v);
+    if (typeof v === 'string') return v.trim() !== '' && isFinite(Number(v));
+    return false;
+}
 const configLoader = new ConfigLoader(process.env.CONFIG_PATH || 'config/config.yaml');
-const rpcUrl = configLoader.getRpcUrl();
 const metricsConfig = configLoader.getMetrics();
 const backendType = configLoader.getMetricsBackendType();
 const influxConfig = configLoader.getInfluxDbConfig();
 
-const polkadotApi = new PolkadotAPI(rpcUrl);
 const metricsManager = new MetricsManager(backendType, influxConfig);
 
 // Metric name mappings for better clarity
@@ -47,11 +56,24 @@ metricsConfig.forEach(palletConfig => {
 
 router.get('/metrics', async (req, res) => {
     logger.debug('Metrics endpoint hit');
+
+    const now = Date.now();
+    if (metricsCache.output && (now - metricsCache.timestamp) < CACHE_TTL_MS) {
+        logger.debug('Serving metrics from cache');
+        res.set('Content-Type', 'text/plain');
+        return res.send(metricsCache.output);
+    }
+
     try {
         const chainName = await polkadotApi.fetchChainName();
         const blockNumber = await polkadotApi.fetchBlockNumber();
 
         let metricsOutput = '';
+
+        // Node up gauge — emitted first so Prometheus always sees it
+        metricsOutput += `# HELP polkadot_node_up Whether the Polkadot node is reachable (1 = up, 0 = down)\n`;
+        metricsOutput += `# TYPE polkadot_node_up gauge\n`;
+        metricsOutput += `polkadot_node_up{chain="${chainName}"} 1\n\n`;
 
         // Add chain info metric
         metricsOutput += `# HELP chain_info ${METRIC_DESCRIPTIONS.chain_info}\n`;
@@ -88,49 +110,40 @@ router.get('/metrics', async (req, res) => {
                         if (typeof value === 'object' && value !== null) {
                             // Case 1: It's a single bounty object with direct query
                             if (value.proposer && params.length > 0) {
-                                // When a bounty ID is provided directly, use that ID
                                 const bountyId = params[0];
-
-                                // Process each property of the bounty
                                 for (const [prop, propValue] of Object.entries(value)) {
-                                    // Special handling for status which is a nested object
-                                    if (prop === 'status' && typeof propValue === 'object') {
-                                        metricsOutput += `${baseMetric}_status{chain="${chainName}",bounty_id="${bountyId}"} ${JSON.stringify(propValue)}\n`;
-                                    } else if (typeof propValue !== 'object' || propValue === null) {
-                                        metricsOutput += `${baseMetric}_${prop}{chain="${chainName}",bounty_id="${bountyId}"} ${propValue}\n`;
+                                    if (isPrometheusNumeric(propValue)) {
+                                        metricsOutput += `${baseMetric}_${prop}{chain="${chainName}",bounty_id="${bountyId}"} ${Number(propValue)}\n`;
                                     } else {
-                                        metricsOutput += `${baseMetric}_${prop}{chain="${chainName}",bounty_id="${bountyId}"} ${JSON.stringify(propValue)}\n`;
+                                        logger.debug(`Skipping non-numeric bounty prop "${prop}" for bounty ${bountyId}`);
                                     }
                                 }
                             }
                             // Case 2: It's a collection of bounties (no direct bounty ID query)
                             else {
-                                // Check if this is the collection format (object with numeric keys)
                                 const hasNumericKeys = Object.keys(value).some(key => !isNaN(parseInt(key)));
 
                                 if (hasNumericKeys) {
-                                    // Process as collection of bounties
                                     for (const [bountyId, bountyData] of Object.entries(value)) {
                                         if (typeof bountyData === 'object' && bountyData !== null) {
-                                            // For each bounty property, output a separate metric
                                             for (const [prop, propValue] of Object.entries(bountyData)) {
-                                                if (typeof propValue !== 'object' || propValue === null) {
-                                                    metricsOutput += `${baseMetric}_${prop}{chain="${chainName}",bounty_id="${bountyId}"} ${propValue}\n`;
+                                                if (isPrometheusNumeric(propValue)) {
+                                                    metricsOutput += `${baseMetric}_${prop}{chain="${chainName}",bounty_id="${bountyId}"} ${Number(propValue)}\n`;
                                                 } else {
-                                                    metricsOutput += `${baseMetric}_${prop}{chain="${chainName}",bounty_id="${bountyId}"} ${JSON.stringify(propValue)}\n`;
+                                                    logger.debug(`Skipping non-numeric bounty prop "${prop}" for bounty ${bountyId}`);
                                                 }
                                             }
                                         }
                                     }
                                 }
-                                // Case 3: It's a single bounty in the old format (direct properties)
+                                // Case 3: Single bounty in direct-properties format
                                 else if (value.proposer) {
                                     const bountyId = params.length > 0 ? params[0] : "unknown";
                                     for (const [prop, propValue] of Object.entries(value)) {
-                                        if (typeof propValue !== 'object' || propValue === null) {
-                                            metricsOutput += `${baseMetric}_${prop}{chain="${chainName}",bounty_id="${bountyId}"} ${propValue}\n`;
+                                        if (isPrometheusNumeric(propValue)) {
+                                            metricsOutput += `${baseMetric}_${prop}{chain="${chainName}",bounty_id="${bountyId}"} ${Number(propValue)}\n`;
                                         } else {
-                                            metricsOutput += `${baseMetric}_${prop}{chain="${chainName}",bounty_id="${bountyId}"} ${JSON.stringify(propValue)}\n`;
+                                            logger.debug(`Skipping non-numeric bounty prop "${prop}" for bounty ${bountyId}`);
                                         }
                                     }
                                 }
@@ -155,31 +168,22 @@ router.get('/metrics', async (req, res) => {
                             metricsOutput += `${metricName}{chain="${chainName}",era="${eraType}",validator="${validator}"} ${points}\n`;
                         }
                     } else if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
-                        // Handle case where we got multiple entries from storage with params
-                        // Make sure value is a non-null object before calling Object.entries
                         try {
                             const entries = Object.entries(value);
                             logger.debug(`Processing object with ${entries.length} entries for ${palletConfig.pallet}.${storageItem.name}`);
 
                             for (const [paramKey, paramValue] of entries) {
-                                // Additional null checks for paramValue
-                                const formattedValue = paramValue === null || paramValue === undefined
-                                    ? "null"
-                                    : typeof paramValue === 'object'
-                                        ? JSON.stringify(paramValue)
-                                        : paramValue;
-
-                                metricsOutput += `${metricName}{chain="${chainName}",param="${paramKey}"} ${formattedValue}\n`;
+                                if (isPrometheusNumeric(paramValue)) {
+                                    metricsOutput += `${metricName}{chain="${chainName}",param="${paramKey}"} ${Number(paramValue)}\n`;
+                                } else {
+                                    logger.debug(`Skipping non-numeric value for ${metricName} param="${paramKey}"`);
+                                }
                             }
                         } catch (err) {
                             logger.error(`Error processing object entries for ${palletConfig.pallet}.${storageItem.name}: ${err.message}`);
-                            // Fallback to simpler representation
-                            metricsOutput += `${metricName}{chain="${chainName}"} ${JSON.stringify(value)}\n`;
                         }
                     } else if (Array.isArray(value)) {
-                        // Handle array values
-                        logger.debug(`Processing array with ${value.length} items for ${palletConfig.pallet}.${storageItem.name}`);
-                        metricsOutput += `${metricName}{chain="${chainName}"} ${JSON.stringify(value)}\n`;
+                        logger.debug(`Skipping array value for ${metricName} — arrays are not valid Prometheus sample values`);
                     } else {
                         // Simple scalar value
                         metricsOutput += `${metricName}{chain="${chainName}"} ${value}\n`;
@@ -193,11 +197,17 @@ router.get('/metrics', async (req, res) => {
             }
         }
 
+        metricsCache = { output: metricsOutput, timestamp: Date.now() };
         res.set('Content-Type', 'text/plain');
         res.send(metricsOutput);
     } catch (error) {
         logger.error(`Error fetching metrics: ${error.message}`);
-        res.status(500).send('Internal Server Error');
+        const errorOutput =
+            `# HELP polkadot_node_up Whether the Polkadot node is reachable (1 = up, 0 = down)\n` +
+            `# TYPE polkadot_node_up gauge\n` +
+            `polkadot_node_up 0\n`;
+        res.set('Content-Type', 'text/plain');
+        res.status(503).send(errorOutput);
     }
 });
 

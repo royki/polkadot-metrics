@@ -3,6 +3,11 @@ const logger = require('../utils/logger');
 const ConfigLoader = require('../config/configLoader');
 const HandlerFactory = require('../handlers/HandlerFactory');
 
+const SAFE_RESOLVERS = {
+    'unwrapOrDefault().index.toNumber()': (v) => v.unwrapOrDefault().index.toNumber(),
+    'unwrapOrDefault().toNumber()': (v) => v.unwrapOrDefault().toNumber(),
+};
+
 class PolkadotAPI {
     constructor(rpcUrl) {
         this.rpcUrl = rpcUrl;
@@ -64,7 +69,14 @@ class PolkadotAPI {
             if (this.paramResolvers[pallet]?.[paramName]) {
                 const paramValue = await this.api.query[pallet][paramName]();
                 const resolver = this.paramResolvers[pallet][paramName];
-                return eval(`paramValue.${resolver}`);
+                const resolverFn = SAFE_RESOLVERS[resolver];
+                if (!resolverFn) {
+                    throw new Error(
+                        `Unknown resolver: "${resolver}" for ${pallet}.${paramName}. ` +
+                        `Add it to SAFE_RESOLVERS in polkadotApi.js to use it.`
+                    );
+                }
+                return resolverFn(paramValue);
             }
 
             // Otherwise just return the param as is
