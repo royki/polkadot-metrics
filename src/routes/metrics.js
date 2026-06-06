@@ -1,10 +1,13 @@
 const express = require('express');
-const PolkadotAPI = require('../api/polkadotApi');
 const MetricsManager = require('../metrics/metricsManager');
 const ConfigLoader = require('../config/configLoader');
 const logger = require('../utils/logger');
+const polkadotApi = require('../api/apiInstance');
 
 const router = express.Router();
+
+const CACHE_TTL_MS = 30 * 1000;
+let metricsCache = { output: null, timestamp: 0 };
 
 function isPrometheusNumeric(v) {
     if (v === null || v === undefined) return false;
@@ -14,12 +17,10 @@ function isPrometheusNumeric(v) {
     return false;
 }
 const configLoader = new ConfigLoader(process.env.CONFIG_PATH || 'config/config.yaml');
-const rpcUrl = configLoader.getRpcUrl();
 const metricsConfig = configLoader.getMetrics();
 const backendType = configLoader.getMetricsBackendType();
 const influxConfig = configLoader.getInfluxDbConfig();
 
-const polkadotApi = new PolkadotAPI(rpcUrl);
 const metricsManager = new MetricsManager(backendType, influxConfig);
 
 // Metric name mappings for better clarity
@@ -55,11 +56,24 @@ metricsConfig.forEach(palletConfig => {
 
 router.get('/metrics', async (req, res) => {
     logger.debug('Metrics endpoint hit');
+
+    const now = Date.now();
+    if (metricsCache.output && (now - metricsCache.timestamp) < CACHE_TTL_MS) {
+        logger.debug('Serving metrics from cache');
+        res.set('Content-Type', 'text/plain');
+        return res.send(metricsCache.output);
+    }
+
     try {
         const chainName = await polkadotApi.fetchChainName();
         const blockNumber = await polkadotApi.fetchBlockNumber();
 
         let metricsOutput = '';
+
+        // Node up gauge — emitted first so Prometheus always sees it
+        metricsOutput += `# HELP polkadot_node_up Whether the Polkadot node is reachable (1 = up, 0 = down)\n`;
+        metricsOutput += `# TYPE polkadot_node_up gauge\n`;
+        metricsOutput += `polkadot_node_up{chain="${chainName}"} 1\n\n`;
 
         // Add chain info metric
         metricsOutput += `# HELP chain_info ${METRIC_DESCRIPTIONS.chain_info}\n`;
@@ -183,11 +197,17 @@ router.get('/metrics', async (req, res) => {
             }
         }
 
+        metricsCache = { output: metricsOutput, timestamp: Date.now() };
         res.set('Content-Type', 'text/plain');
         res.send(metricsOutput);
     } catch (error) {
         logger.error(`Error fetching metrics: ${error.message}`);
-        res.status(500).send('Internal Server Error');
+        const errorOutput =
+            `# HELP polkadot_node_up Whether the Polkadot node is reachable (1 = up, 0 = down)\n` +
+            `# TYPE polkadot_node_up gauge\n` +
+            `polkadot_node_up 0\n`;
+        res.set('Content-Type', 'text/plain');
+        res.status(503).send(errorOutput);
     }
 });
 

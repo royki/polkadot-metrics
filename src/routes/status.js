@@ -1,14 +1,11 @@
 const express = require('express');
-const PolkadotAPI = require('../api/polkadotApi');
 const ConfigLoader = require('../config/configLoader');
 const logger = require('../utils/logger');
+const polkadotApi = require('../api/apiInstance');
 
 const router = express.Router();
 const configLoader = new ConfigLoader(process.env.CONFIG_PATH || 'config/config.yaml');
-const rpcUrl = configLoader.getRpcUrl();
 const metricsConfig = configLoader.getMetrics();
-
-const polkadotApi = new PolkadotAPI(rpcUrl);
 
 router.get('/status', async (req, res) => {
     try {
